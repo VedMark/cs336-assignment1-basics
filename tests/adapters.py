@@ -1,7 +1,16 @@
 from __future__ import annotations
 
+import io
+import itertools
+import json
+import multiprocessing
 import os
-from typing import IO, Any, BinaryIO
+import pickle
+import time
+
+import regex as re
+from collections import Counter, defaultdict
+from typing import IO, Any, BinaryIO, Iterator
 from collections.abc import Iterable
 from jaxtyping import Float, Int
 
@@ -9,6 +18,9 @@ import numpy.typing as npt
 import torch
 from torch import Tensor
 
+from cs336_basics.pretokenization_example import find_chunk_boundaries
+
+PAT = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""")
 
 
 def run_linear(
@@ -301,7 +313,7 @@ def run_transformer_lm(
         num_heads (int): Number of heads to use in multi-headed attention. `d_model` must be
             evenly divisible by `num_heads`.
         d_ff (int): Dimensionality of the feed-forward inner layer (section 3.3).
-        rope_theta (float): The RoPE $\Theta$ parameter.
+        rope_theta (float): The RoPE $Theta$ parameter.
         weights (dict[str, Tensor]): 
             State dict of our reference implementation. {num_layers} refers to an
             integer between `0` and `num_layers - 1` (the layer index).
@@ -538,11 +550,144 @@ def run_load_checkpoint(
     raise NotImplementedError
 
 
+class BPETokenizer:
+    def __init__(
+        self,
+        vocab: dict[int, bytes],
+        merges: list[tuple[bytes, bytes]],
+        special_tokens: list[str] | None = None,
+    ):
+        self.vocab = vocab
+        self.encoder = {v: k for k, v in vocab.items()}
+        self.bpe_ranks = {pair: i for i, pair in enumerate(merges)}
+        self.special_tokens = special_tokens or []
+
+        specials_pattern = "|".join(re.escape(t) for t in sorted(self.special_tokens, key=len, reverse=True))
+        self._specials_pattern_compiled = re.compile(f"({specials_pattern})")
+
+        for b in range(256):
+            token = bytes([b])
+            if token not in self.encoder:
+                token_id = max(self.vocab.keys(), default=-1) + 1
+                self.vocab[token_id] = token
+                self.encoder[token] = token_id
+
+    @classmethod
+    def from_files(
+        cls,
+        vocab_filepath: str,
+        merges_filepath: str,
+        special_tokens: list[str] | None = None,
+    ) -> "BPETokenizer":
+        with open(vocab_filepath, "rb") as f:
+            vocab = pickle.load(f)
+
+        with open(merges_filepath, "rb") as f:
+            merges = pickle.load(f)
+
+        # Ensure special tokens exist in the vocab
+        st = special_tokens or []
+        next_id = max(vocab.keys(), default=-1) + 1
+        existing_values = set(vocab.values())
+        for s in st:
+            b = s.encode("utf-8")
+            if b not in existing_values:
+                vocab[next_id] = b
+                next_id += 1
+
+        return cls(vocab, merges, st)
+
+    def _pretokenize_with_specials(self, text: str) -> Iterator[tuple[str, bool]]:
+        """Splits text into pre-tokens while preserving special tokens."""
+        if not text:
+            return
+
+        if not self.special_tokens:
+            for m in PAT.finditer(text):
+                yield m.group(), False
+        else:
+            pieces = self._specials_pattern_compiled.split(text)
+
+            for index, piece in enumerate(pieces):
+                if piece == "":
+                    continue
+
+                if index % 2 == 1:
+                    yield piece, True
+                else:
+                    for m in PAT.finditer(piece):
+                        yield m.group(), False
+
+    def _get_pairs(self, word: list[bytes]) -> set[tuple[bytes, bytes]]:
+        """Return set of symbol pairs in a word."""
+        return {(word[i], word[i + 1]) for i in range(len(word) - 1)}
+
+    def _merge_bpe_pairs(self, token: bytes) -> list[bytes]:
+        """Apply BPE merges to one token."""
+
+        word = [bytes([b]) for b in token]
+        if not word:
+            return []
+
+        pairs = self._get_pairs(word)
+
+        while True:
+            ranked_pairs = [(self.bpe_ranks[p], p) for p in pairs if p in self.bpe_ranks]
+            if not ranked_pairs:
+                break
+            _, best_pair = min(ranked_pairs)
+
+            first, second = best_pair
+            new_word = []
+            i = 0
+            while i < len(word):
+                try:
+                    j = word.index(first, i)
+                except ValueError:
+                    new_word.extend(word[i:])
+                    break
+                new_word.extend(word[i:j])
+                if j < len(word) - 1 and word[j + 1] == second:
+                    new_word.append(first + second)
+                    i = j + 2
+                else:
+                    new_word.append(word[j])
+                    i = j + 1
+
+            word = new_word
+            if len(word) == 1:
+                break
+            pairs = self._get_pairs(word)
+
+        return word
+
+    def encode(self, text: str) -> list[int]:
+        pre_tokens = list(self._pretokenize_with_specials(text))
+        tokens: list[int] = []
+        for token_text, is_special in pre_tokens:
+            if is_special:
+                token_id = self.encoder[token_text.encode("utf-8")]
+                tokens.append(token_id)
+            else:
+                for subtoken in self._merge_bpe_pairs(token_text.encode("utf-8")):
+                    token_id = self.encoder.get(subtoken)
+                    tokens.append(token_id)
+        return tokens
+
+    def encode_iterable(self, iterable: Iterable[str]) -> Iterator[int]:
+        for it in iterable:
+            yield from self.encode(it)
+
+    def decode(self, ids: list[int]) -> str:
+        byte_seq = b"".join(self.vocab[i] for i in ids if i in self.vocab)
+        return byte_seq.decode("utf-8", errors="replace")
+
+
 def get_tokenizer(
     vocab: dict[int, bytes],
     merges: list[tuple[bytes, bytes]],
     special_tokens: list[str] | None = None,
-) -> Any:
+) -> BPETokenizer:
     """Given a vocabulary, a list of merges, and a list of special tokens,
     return a BPE tokenizer that uses the provided vocab, merges, and special tokens.
 
@@ -558,7 +703,49 @@ def get_tokenizer(
     Returns:
         A BPE tokenizer that uses the provided vocab, merges, and special tokens.
     """
-    raise NotImplementedError
+    return BPETokenizer(vocab, merges, special_tokens)
+
+
+def _get_pretokens(file_obj, special_tokens: list[str]) -> Iterator[str]:
+    text = file_obj.read()
+    special_tokens_joined = "|".join(re.escape(t) for t in special_tokens)
+    for line_chunk in re.split(special_tokens_joined, text):
+        yield from [x.group() for x in PAT.finditer(line_chunk)]
+
+def execute(inputs) -> list[str]:
+    file_name, special_tokens, start, end = inputs
+    with open(file_name, "rb") as file_obj:
+        file_obj.seek(start)
+        chunk = file_obj.read(end - start).decode("utf-8", errors="ignore")
+    return list(_get_pretokens(io.StringIO(chunk), special_tokens))
+
+
+def _get_pretokens_multiprocessing(file_obj, special_tokens: list[str], processors: int) -> Iterator[str]:
+    boundaries = find_chunk_boundaries(
+        file_obj, processors, "<|endoftext|>".encode("utf-8")
+    )
+
+    file_path = file_obj.name
+
+    inputs = ((file_path, special_tokens, start, end) for (start, end) in zip(boundaries[:-1], boundaries[1:]))
+
+    with multiprocessing.Pool(processes=processors) as pool:
+        for chunked_pretokens in pool.imap_unordered(execute, inputs):
+            yield from chunked_pretokens
+
+
+def _merge_pair(token_seq: tuple[bytes, ...], pair: tuple[bytes, bytes], merged_pair: bytes) -> tuple[bytes, ...]:
+    """Helper to merge pairs in a token sequence."""
+    new_token_seq = []
+    i = 0
+    while i < len(token_seq):
+        if i < len(token_seq) - 1 and token_seq[i] == pair[0] and token_seq[i + 1] == pair[1]:
+            new_token_seq.append(merged_pair)
+            i += 2
+        else:
+            new_token_seq.append(token_seq[i])
+            i += 1
+    return tuple(new_token_seq)
 
 
 def run_train_bpe(
@@ -588,4 +775,76 @@ def run_train_bpe(
                 representing that <token1> was merged with <token2>.
                 Merges are ordered by order of creation.
     """
-    raise NotImplementedError
+    vocab: dict[int, bytes] = {
+        x: bytes([x]) for x in range(256)
+    } | {
+        x: s.encode("utf-8") for x, s in enumerate(special_tokens, 256)
+    }
+    merges: list[tuple[bytes, bytes]] = []
+
+    # Decompose and count frequencies of pre-tokens in the input file.
+    t_start = time.time()
+    with open(input_path, "rb") as f:
+        pre_tokens = _get_pretokens_multiprocessing(f, special_tokens=special_tokens, processors=os.cpu_count() or 1)
+        tokens_freq = Counter(
+            tuple(bytes([x]) for x in pre_token.encode("utf-8")) for pre_token in pre_tokens
+        )
+    print(f"Token frequency counting took {time.time() - t_start:.2f} seconds, total {len(tokens_freq)} tokens")
+
+    # Count byte-pairs and cache them.
+    t_start = time.time()
+    pair_cache: dict[tuple[bytes, bytes], set[tuple[bytes, ...]]] = defaultdict(set)
+    pair_count: dict[tuple[bytes, bytes], int] = defaultdict(int)
+    for token_seq, freq in tokens_freq.items():
+        for t1, t2 in zip(token_seq, itertools.islice(token_seq, 1, None)):
+            pair_count[(t1, t2)] += freq
+            pair_cache[(t1, t2)].add(token_seq)
+    print(f"Byte-pair counting took {time.time() - t_start:.2f} seconds, total {len(pair_count)} byte-pairs")
+
+    t_start = time.time()
+
+    while len(vocab) < vocab_size:
+        if not pair_count:
+            break
+        # Find the most frequent pair, breaking ties by the pair's value
+        pair = max(pair_count, key=lambda p: (pair_count[p], p))
+
+        merges.append(pair)
+        merged_pair = pair[0] + pair[1]
+        vocab[len(vocab)] = merged_pair
+
+        # Create a list to iterate over, as pair_cache will be modified
+        sequences_to_update = list(pair_cache[pair])
+        for token_seq in sequences_to_update:
+            if token_seq not in tokens_freq:
+                continue
+
+            freq = tokens_freq.pop(token_seq)
+
+            # Decrement counts for pairs in the old token sequence
+            for p in zip(token_seq, itertools.islice(token_seq, 1, None)):
+                pair_count[p] -= freq
+                if p in pair_cache:
+                    pair_cache[p].discard(token_seq)
+                if pair_count[p] == 0:
+                    del pair_count[p]
+                    del pair_cache[p]
+
+            # Merge the pair to create a new token sequence
+            new_token_seq = _merge_pair(token_seq, pair, merged_pair)
+            tokens_freq[new_token_seq] += freq
+
+            # Increment counts for pairs in the new token sequence
+            for p in zip(new_token_seq, itertools.islice(new_token_seq, 1, None)):
+                pair_count[p] += freq
+                pair_cache[p].add(new_token_seq)
+
+        # Clean up the merged pair
+        if pair in pair_count:
+            del pair_count[pair]
+        if pair in pair_cache:
+            del pair_cache[pair]
+
+    print(f"Merging pairs took: {time.time() - t_start:.2f} seconds")
+
+    return vocab, merges
