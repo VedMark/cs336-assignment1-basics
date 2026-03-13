@@ -3,11 +3,13 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import pickle
 import time
 
+import einops
 import regex as re
 from collections import Counter, defaultdict
 from typing import IO, Any, BinaryIO, Iterator
@@ -21,6 +23,27 @@ from torch import Tensor
 from cs336_basics.pretokenization_example import find_chunk_boundaries
 
 PAT = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""")
+
+
+class Linear(torch.nn.Module):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        device: torch.device | None =None,
+        dtype: torch.dtype | None=None,
+    ) -> None:
+        super().__init__()
+
+        std = math.sqrt(2 / (in_features + out_features))
+        initialization = torch.nn.init.trunc_normal_(
+            torch.empty(out_features, in_features, device=device, dtype=dtype),
+            mean=0.0, std=std, a=-3 * std, b=3 * std,
+        )
+        self.weight = torch.nn.Parameter(initialization)
+
+    def forward(self, x: Float[Tensor, "... in_features"]) -> Float[Tensor, "... out_features"]:
+        return einops.einsum(x, self.weight, "... d_in, d_out d_in -> ... d_out")
 
 
 def run_linear(
@@ -41,9 +64,28 @@ def run_linear(
     Returns:
         Float[Tensor, "... d_out"]: The transformed output of your linear module.
     """
+    layer = Linear(d_in, d_out)
+    layer.load_state_dict({"weight": weights})
+    return layer(in_features)
 
-    raise NotImplementedError
 
+class Embedding(torch.nn.Module):
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        device: torch.device | None =None,
+        dtype: torch.dtype | None=None,
+    ) -> None:
+        super().__init__()
+
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+
+        self.weight = torch.nn.Parameter(torch.empty(num_embeddings, embedding_dim, device=device, dtype=dtype))
+
+    def forward(self, input: Int[Tensor, "..."]) -> Float[Tensor, "... d_model"]:
+        return self.weight[input]
 
 def run_embedding(
     vocab_size: int,
@@ -64,8 +106,27 @@ def run_embedding(
         Float[Tensor, "... d_model"]: Batch of embeddings returned by your Embedding layer.
     """
 
-    raise NotImplementedError
+    layer = Embedding(vocab_size, d_model)
+    layer.load_state_dict({"weight": weights})
+    return layer(token_ids)
 
+
+class SwiGLU(torch.nn.Module):
+    def __init__(self, d_model: int, d_ff: int) -> None:
+        super().__init__()
+
+        self.d_ff = d_ff
+
+        self.silu = SiLU()
+
+        self.w1 = Linear(d_model, self.d_ff)
+        self.w2 = Linear(self.d_ff, d_model)
+        self.w3 = Linear(d_model, self.d_ff)
+
+    def forward(self, x: Float[Tensor, "... d_model"]) -> Float[Tensor, "... d_model"]:
+        silu_x: Float[Tensor, "... d_ff"] = self.silu(self.w1(x))
+        w3_x: Float[Tensor, "... d_ff"] = self.w3(x)
+        return self.w2(silu_x * w3_x)
 
 def run_swiglu(
     d_model: int,
@@ -89,14 +150,46 @@ def run_swiglu(
     Returns:
         Float[Tensor, "... d_model"]: Output embeddings of the same shape as the input embeddings.
     """
-    # Example:
-    # If your state dict keys match, you can use `load_state_dict()`
-    # swiglu.load_state_dict(weights)
-    # You can also manually assign the weights
-    # swiglu.w1.weight.data = w1_weight
-    # swiglu.w2.weight.data = w2_weight
-    # swiglu.w3.weight.data = w3_weight
-    raise NotImplementedError
+    layer = SwiGLU(d_model, d_ff)
+    layer.load_state_dict({"w1.weight": w1_weight, "w2.weight": w2_weight, "w3.weight": w3_weight})
+    return layer(in_features)
+
+
+def scaled_dot_product_attention(
+    queries: Float[Tensor, "batch_size ... seq_len d_k"],
+    keys: Float[Tensor, "batch_size ... seq_len d_k"],
+    values: Float[Tensor, "batch_size ... seq_len d_v"],
+    mask: Float[Tensor, "seq_len seq_len"] | None = None,
+) -> Float[Tensor, "batch_size ... d_v"]:
+    d_k = queries.shape[-1]
+
+    scores: Float[Tensor, "batch_size ... seq_len seq_len"] = einops.einsum(
+        queries, keys,
+        "b ... q d, b ... k d -> b ... q k",
+    ) / math.sqrt(d_k)
+
+    if mask is not None:
+        mask_bool = mask.to(dtype=torch.bool, device=scores.device)
+
+        while mask_bool.dim() < scores.dim():
+            mask_bool = mask_bool.unsqueeze(0)
+
+        scores = scores.masked_fill(~mask_bool, -float("inf"))
+
+        attn_probs = softmax(scores, dim=-1)
+        attn_probs = attn_probs * mask_bool.to(dtype=attn_probs.dtype)
+        denom = attn_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        attn_probs = attn_probs / denom
+    else:
+        attn_probs = softmax(scores, dim=-1)
+
+    out: Float[Tensor, "batch_size ... seq_len d_v"] = einops.einsum(
+        attn_probs, values,
+        "b ... q k, b ... k d -> b ... q d",
+    )
+
+    return out
+
 
 
 def run_scaled_dot_product_attention(
@@ -117,8 +210,72 @@ def run_scaled_dot_product_attention(
     Returns:
         Float[Tensor, " ... queries d_v"]: Output of SDPA
     """
-    raise NotImplementedError
+    return scaled_dot_product_attention(Q, K, V, mask)
 
+
+class CausalMultiHeadSelfAttention(torch.nn.Module):
+    def __init__(self, d_model: int, num_heads: int, rope: RotaryPositionalEmbedding | None = None):
+        super().__init__()
+
+        self.d_model = d_model
+        self.num_heads = num_heads
+
+        self.d_k = self.d_v = d_model // num_heads
+
+        self.q_proj = Linear(d_model, num_heads * self.d_k)
+        self.k_proj = Linear(d_model, num_heads * self.d_k)
+        self.v_proj = Linear(d_model, num_heads * self.d_v)
+
+        self.output_proj = Linear(num_heads * self.d_v, d_model)
+
+        self.rope = rope
+
+    def forward(
+        self,
+        x: Float[Tensor, "batch seq_len d_model"],
+        mask: Float[Tensor, "seq_len seq_len"] | None = None,
+        token_positions: Int[Tensor, "batch seq_len"] | None = None,
+    ) -> Float[Tensor, "batch seq_len d_model"]:
+        b, s = x.shape[:2]
+
+        q: Float[Tensor, "batch seq_len (num_heads d_k)"] = self.q_proj(x)
+        k: Float[Tensor, "batch seq_len (num_heads d_k)"] = self.k_proj(x)
+        v: Float[Tensor, "batch seq_len (num_heads d_v)"] = self.v_proj(x)
+
+        q = einops.rearrange(q, "b s (h d_k) -> b h s d_k", h=self.num_heads)
+        k = einops.rearrange(k, "b s (h d_k) -> b h s d_k", h=self.num_heads)
+        v = einops.rearrange(v, "b s (h d_v) -> b h s d_v", h=self.num_heads)
+
+        if self.rope is not None:
+            if token_positions is None:
+                token_positions = torch.arange(s, device=x.device).unsqueeze(0).expand(b, -1)
+
+            q = einops.rearrange(q, "b h s d -> (b h) s d")
+            k = einops.rearrange(k, "b h s d -> (b h) s d")
+
+            token_positions_bh = token_positions.repeat_interleave(self.num_heads, dim=0)
+
+            q = self.rope(q, token_positions_bh)
+            k = self.rope(k, token_positions_bh)
+
+            q = einops.rearrange(q, "(b h) s d -> b h s d", b=b, h=self.num_heads)
+            k = einops.rearrange(k, "(b h) s d -> b h s d", b=b, h=self.num_heads)
+
+        causal_mask: Float[Tensor, "seq_len seq_len"] = torch.tril(
+            torch.ones((s, s), device=x.device, dtype=torch.float32)
+        )
+
+        if mask is not None:
+            full_mask = causal_mask.to(torch.bool) & mask.to(torch.bool)
+        else:
+            full_mask = causal_mask.to(torch.bool)
+
+        attn_out: Float[Tensor, "batch num_heads seq_len d_v"] = scaled_dot_product_attention(
+            q, k, v, mask=full_mask,
+        )
+
+        attn_out = einops.rearrange(attn_out, "b h s d_v -> b s (h d_v)")
+        return self.output_proj(attn_out)
 
 def run_multihead_self_attention(
     d_model: int,
@@ -151,7 +308,14 @@ def run_multihead_self_attention(
         Float[Tensor, " ... sequence_length d_out"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    layer = CausalMultiHeadSelfAttention(d_model, num_heads)
+    layer.load_state_dict({
+        "q_proj.weight": q_proj_weight,
+        "k_proj.weight": k_proj_weight,
+        "v_proj.weight": v_proj_weight,
+        "output_proj.weight": o_proj_weight,
+    })
+    return layer(in_features)
 
 
 def run_multihead_self_attention_with_rope(
@@ -191,7 +355,60 @@ def run_multihead_self_attention_with_rope(
         Float[Tensor, " ... sequence_length d_out"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    layer = CausalMultiHeadSelfAttention(d_model, num_heads)
+    layer.load_state_dict({
+        "q_proj.weight": q_proj_weight,
+        "k_proj.weight": k_proj_weight,
+        "v_proj.weight": v_proj_weight,
+        "output_proj.weight": o_proj_weight,
+    })
+    d_k = d_model // num_heads
+    layer.rope = RotaryPositionalEmbedding(theta, d_k, max_seq_len)
+    return layer(in_features, token_positions=token_positions)
+
+
+class RotaryPositionalEmbedding(torch.nn.Module):
+    def __init__(
+        self,
+        theta: float,
+        d_k: int,
+        max_seq_len: int,
+        device: torch.device | None =None,
+    ):
+        super().__init__()
+
+        self.theta = theta
+        self.d_k = d_k
+        self.max_seq_len = max_seq_len
+        self.device = device
+
+        positions: Int[Tensor, "max_seq_len 1"] = torch.arange(max_seq_len, device=device).unsqueeze(1)
+        dim_indices: Int[Tensor, "d_k//2"] = torch.arange(0, d_k, 2, device=device)
+        frequencies: Float[Tensor, "d_k//2"] = self.theta ** (-dim_indices.float() / d_k)
+        angles: Float[Tensor, "max_seq_len d_k//2"] = positions * frequencies
+
+        self.register_buffer("cos_cached", torch.cos(angles), persistent=False)
+        self.register_buffer("sin_cached", torch.sin(angles), persistent=False)
+
+    def forward(
+        self,
+        x: Float[Tensor, "batch seq_len d_k"],
+        token_positions: Int[Tensor, "batch seq_len"],
+    ) -> Float[Tensor, "batch seq_len d_k"]:
+        cos: Float[Tensor, "batch seq_len d_k//2"] = self.cos_cached[token_positions]
+        sin: Float[Tensor, "batch seq_len d_k//2"] = self.sin_cached[token_positions]
+
+        x_even: Float[Tensor, "batch seq_len d_k//2"] = x[..., ::2]
+        x_odd: Float[Tensor, "batch seq_len d_k//2"] = x[..., 1::2]
+
+        x_rotated_even: Float[Tensor, "batch seq_len d_k//2"] = x_even * cos - x_odd * sin
+        x_rotated_odd: Float[Tensor, "batch seq_len d_k//2"] = x_even * sin + x_odd * cos
+
+        x_out: Float[Tensor, "batch seq_len d_k"] = torch.empty_like(x)
+        x_out[..., ::2] = x_rotated_even
+        x_out[..., 1::2] = x_rotated_odd
+
+        return x_out
 
 
 def run_rope(
@@ -213,7 +430,30 @@ def run_rope(
     Returns:
         Float[Tensor, " ... sequence_length d_k"]: Tensor with RoPEd input.
     """
-    raise NotImplementedError
+    rope = RotaryPositionalEmbedding(theta, d_k, max_seq_len)
+    return rope(in_query_or_key, token_positions)
+
+
+class TransformerBlock(torch.nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        d_ff: int,
+        max_seq_len: int,
+        theta: float,
+    ):
+        super().__init__()
+        rope = RotaryPositionalEmbedding(theta, d_model // num_heads, max_seq_len)
+        self.attn = CausalMultiHeadSelfAttention(d_model, num_heads, rope=rope)
+        self.ln1 = RMSNorm(d_model)
+        self.ln2 = RMSNorm(d_model)
+        self.ffn = SwiGLU(d_model, d_ff)
+
+    def forward(self, x: Float[Tensor, "batch seq_len d_model"]) -> Float[Tensor, "batch seq_len d_model"]:
+        x = self.attn(self.ln1(x)) + x
+        x = self.ffn(self.ln2(x)) + x
+        return x
 
 
 def run_transformer_block(
@@ -286,8 +526,40 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
+    layer = TransformerBlock(d_model, num_heads, d_ff, max_seq_len, theta)
+    layer.load_state_dict(weights)
+    return layer(in_features)
 
+
+class TransformerLM(torch.nn.Module):
+    def __init__(
+        self,
+        vocal_size: int,
+        context_length: int,
+        d_model: int,
+        num_layers: int,
+        num_heads: int,
+        d_ff: int,
+        rope_theta: float,
+    ):
+        super().__init__()
+        self.token_embeddings = Embedding(vocal_size, d_model)
+        self.layers = torch.nn.ModuleList(
+            [
+                TransformerBlock(d_model, num_heads, d_ff, context_length, rope_theta)
+                for _ in range(num_layers)
+            ]
+        )
+        self.ln_final = RMSNorm(d_model)
+        self.lm_head = Linear(d_model, vocal_size)
+
+    def forward(self, x: Int[Tensor, "batch seq_len"]) -> Float[Tensor, "batch seq_len vocab_size"]:
+        x = self.token_embeddings(x)
+        for layer in self.layers:
+            x = layer(x)
+        x = self.ln_final(x)
+        x = self.lm_head(x)
+        return x
 
 def run_transformer_lm(
     vocab_size: int,
@@ -368,8 +640,35 @@ def run_transformer_lm(
         Float[Tensor, "batch_size sequence_length vocab_size"]: Tensor with the predicted unnormalized
         next-word distribution for each token.
     """
-    raise NotImplementedError
+    layer = TransformerLM(vocab_size, context_length, d_model, num_layers, num_heads, d_ff, rope_theta)
+    layer.load_state_dict(weights)
+    return layer(in_indices)
 
+
+class RMSNorm(torch.nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        eps: float = 1e-5,
+        device: torch.device | None =None,
+        dtype: torch.dtype | None=None,
+    ):
+        super().__init__()
+
+        self.d_model = d_model
+        self.eps = eps
+
+        self.weight = torch.nn.Parameter(torch.rand(d_model, device=device, dtype=dtype))
+
+    def forward(self, x: Float[Tensor, "batch seq_len d_model"]) -> Float[Tensor, "batch seq_len d_model"]:
+        in_type = x.dtype
+
+        x = x.to(torch.float32)
+
+        rms_a: Float[Tensor, "batch seq_len 1"] = torch.rsqrt((1 / self.d_model) * x.pow(2).sum(-1, keepdim=True) + self.eps)
+        result: Float[Tensor, "batch seq_len d_model"] = rms_a * x * self.weight
+
+        return result.to(in_type)
 
 def run_rmsnorm(
     d_model: int,
@@ -391,7 +690,22 @@ def run_rmsnorm(
         Float[Tensor,"... d_model"]: Tensor of with the same shape as `in_features` with the output of running
         RMSNorm of the `in_features`.
     """
-    raise NotImplementedError
+    layer = RMSNorm(d_model, eps=eps)
+    layer.load_state_dict({"weight": weights})
+    return layer(in_features)
+
+
+class SiLU(torch.nn.Module):
+    def __init__(self, device: torch.device | None =None, dtype: torch.dtype | None=None):
+        super().__init__()
+        self.device = device
+        self.dtype = dtype
+
+    def forward(self, x: Float[Tensor, "... d_model"]) -> Float[Tensor, "... d_model"]:
+        in_type = x.dtype
+        x = x.to(torch.float32)
+        result = x * torch.sigmoid(x)
+        return result.to(in_type)
 
 
 def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
@@ -405,7 +719,8 @@ def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
         Float[Tensor,"..."]: of with the same shape as `in_features` with the output of applying
         SiLU to each element.
     """
-    raise NotImplementedError
+    layer = SiLU()
+    return layer(in_features)
 
 
 def run_get_batch(
@@ -431,6 +746,13 @@ def run_get_batch(
     raise NotImplementedError
 
 
+def softmax(in_features: Float[Tensor, "..."], dim: int) -> Float[Tensor, "..."]:
+    in_normalized = in_features - in_features.max(dim=dim, keepdim=True).values
+    exp = torch.exp(in_normalized)
+    exp_sum = exp.sum(dim=dim, keepdim=True)
+    return exp / exp_sum
+
+
 def run_softmax(in_features: Float[Tensor, " ..."], dim: int) -> Float[Tensor, " ..."]:
     """
     Given a tensor of inputs, return the output of softmaxing the given `dim`
@@ -444,7 +766,7 @@ def run_softmax(in_features: Float[Tensor, " ..."], dim: int) -> Float[Tensor, "
         Float[Tensor, "..."]: Tensor of with the same shape as `in_features` with the output of
         softmax normalizing the specified `dim`.
     """
-    raise NotImplementedError
+    return softmax(in_features, dim)
 
 
 def run_cross_entropy(inputs: Float[Tensor, " batch_size vocab_size"], targets: Int[Tensor, " batch_size"]) -> Float[Tensor, ""]:
