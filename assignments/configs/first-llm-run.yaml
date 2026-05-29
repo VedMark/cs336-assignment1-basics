@@ -1,0 +1,49 @@
+experiment:
+  name: first-llm-run
+  description: "A test run to verify correctness of the implementation."
+  experiments_dir: experiments
+
+data:
+  train_path: data/encoded/tinystories_train.npy
+  val_path: data/encoded/tinystories_valid.npy
+  dtype: uint16
+
+model:
+  vocab_size: 10000
+  context_length: 256
+  d_model: 512
+  num_layers: 6
+  num_heads: 8
+  d_ff: 2048
+  rope_theta: 10000.0
+
+optimizer:
+  max_lr: 3.0e-4
+  min_lr: 3.0e-5
+  beta1: 0.9
+  beta2: 0.999
+  eps: 1.0e-8
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+
+training:
+  max_iters: 10000
+  warmup_iters: 200
+  batch_size: 32
+  log_interval: 50
+  val_interval: 500
+  val_iters: 20
+  checkpoint_interval: 1000
+  resume_from: null
+
+wandb:
+  project: "SC336"
+  group: "assignment-1"
+  tags: [ "assignment-1" ]
+
+sweep:
+  method: "bayes"
+  metric:
+    name: "val/loss"
+    goal: "minimize"
+  parameters:

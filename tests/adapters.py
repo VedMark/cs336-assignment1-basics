@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import io
 import itertools
 import json
@@ -10,9 +11,10 @@ import pickle
 import time
 
 import einops
+import numpy as np
 import regex as re
 from collections import Counter, defaultdict
-from typing import IO, Any, BinaryIO, Iterator
+from typing import IO, Any, BinaryIO, Iterator, Optional, Callable
 from collections.abc import Iterable
 from jaxtyping import Float, Int
 
@@ -543,6 +545,17 @@ class TransformerLM(torch.nn.Module):
         rope_theta: float,
     ):
         super().__init__()
+
+        self.config = {
+            "vocal_size": vocal_size,
+            "context_length": context_length,
+            "d_model": d_model,
+            "num_layers": num_layers,
+            "num_heads": num_heads,
+            "d_ff": d_ff,
+            "rope_theta": rope_theta,
+        }
+
         self.token_embeddings = Embedding(vocal_size, d_model)
         self.layers = torch.nn.ModuleList(
             [
@@ -723,6 +736,18 @@ def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
     return layer(in_features)
 
 
+def get_batch(dataset: npt.NDArray, batch_size: int, context_length: int, device: str) -> tuple[torch.Tensor, torch.Tensor]:
+    def iterate_sequences(dataset_, context_length_: int):
+        while True:
+            i = np.random.randint(0, len(dataset_) - context_length_)
+            yield dataset_[i:i + context_length_], dataset_[i + 1:i + context_length_ + 1]
+
+    prefix, postfix = zip(*itertools.islice(iterate_sequences(dataset, context_length), batch_size))
+    prefix_tensor = torch.tensor(np.array(prefix), dtype=torch.long, device=device)
+    postfix_tensor = torch.tensor(np.array(postfix), dtype=torch.long, device=device)
+    return prefix_tensor, postfix_tensor
+
+
 def run_get_batch(
     dataset: npt.NDArray, batch_size: int, context_length: int, device: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -743,7 +768,7 @@ def run_get_batch(
         is the sampled input sequences, and the second tuple item is the corresponding
         language modeling labels.
     """
-    raise NotImplementedError
+    return get_batch(dataset, batch_size, context_length, device)
 
 
 def softmax(in_features: Float[Tensor, "..."], dim: int) -> Float[Tensor, "..."]:
@@ -769,6 +794,14 @@ def run_softmax(in_features: Float[Tensor, " ..."], dim: int) -> Float[Tensor, "
     return softmax(in_features, dim)
 
 
+def cross_entropy(inputs: Float[Tensor, " batch_size vocab_size"], targets: Int[Tensor, " batch_size"]) -> Float[Tensor, ""]:
+    shifted_inputs = inputs - inputs.max(dim=-1, keepdim=True).values
+    esl_inputs = torch.log(torch.exp(shifted_inputs).sum(dim=-1))
+    target_inputs = shifted_inputs[torch.arange(targets.shape[0]), targets]
+    losses = -target_inputs + esl_inputs
+    return losses.mean()
+
+
 def run_cross_entropy(inputs: Float[Tensor, " batch_size vocab_size"], targets: Int[Tensor, " batch_size"]) -> Float[Tensor, ""]:
     """Given a tensor of inputs and targets, compute the average cross-entropy
     loss across examples.
@@ -782,7 +815,25 @@ def run_cross_entropy(inputs: Float[Tensor, " batch_size vocab_size"], targets: 
     Returns:
         Float[Tensor, ""]: The average cross-entropy loss across examples.
     """
-    raise NotImplementedError
+    return cross_entropy(inputs, targets)
+
+
+def gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm: float) -> None:
+    eps = 1e-6
+    params_list = list(parameters)
+
+    total_norm = 0.0
+    for p in params_list:
+        if p.grad is not None:
+            param_norm = p.grad.data.norm(2)
+            total_norm += param_norm.item() ** 2
+    total_norm = total_norm ** 0.5
+
+    if max_l2_norm < total_norm:
+        clip_coef = max_l2_norm / (total_norm + eps)
+        for p in params_list:
+            if p.grad is not None:
+                p.grad.data.mul_(clip_coef)
 
 
 def run_gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm: float) -> None:
@@ -794,14 +845,80 @@ def run_gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm:
 
     The gradients of the parameters (parameter.grad) should be modified in-place.
     """
-    raise NotImplementedError
+    return gradient_clipping(parameters, max_l2_norm)
+
+
+class AdamW(torch.optim.Optimizer):
+    def __init__(
+        self,
+        params: Iterable[torch.nn.Parameter],
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 1e-2,
+    ):
+        if lr < 0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+        defaults = {
+            "lr": lr,
+            "betas": betas,
+            "eps": eps,
+            "weight_decay": weight_decay,
+        }
+        super().__init__(params, defaults)
+
+        self.m = {p: torch.zeros_like(p, memory_format=torch.preserve_format) for p in self.param_groups[0]["params"]}
+        self.v = {p: torch.zeros_like(p, memory_format=torch.preserve_format) for p in self.param_groups[0]["params"]}
+
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+
+                state = self.state[p]
+                t = state.get("t", 1)
+                grad = p.grad.data
+
+                self.m[p] = group["betas"][0] * self.m[p] + (1 - group["betas"][0]) * grad
+                self.v[p] = group["betas"][1] * self.v[p] + (1 - group["betas"][1]) * (grad ** 2)
+
+                a_t = group["lr"] / (1 - group["betas"][0] ** t) * math.sqrt(1 - group["betas"][1] ** t)
+
+                p.data.addcdiv_(self.m[p], self.v[p].sqrt() + group["eps"], value=-a_t)
+                p.data.add_(p.data, alpha=-group["lr"] * group["weight_decay"])
+
+                state["t"] = t + 1
+
+        return loss
 
 
 def get_adamw_cls() -> type[torch.optim.Optimizer]:
     """
     Returns a torch.optim.Optimizer that implements AdamW.
     """
-    raise NotImplementedError
+    return AdamW
+
+
+def lr_cosine_schedule(
+    it: int,
+    max_learning_rate: float,
+    min_learning_rate: float,
+    warmup_iters: int,
+    cosine_cycle_iters: int,
+):
+    if it < warmup_iters:
+        return max_learning_rate * it / warmup_iters
+    elif it <= cosine_cycle_iters:
+        cos_lr = 1 + math.cos(math.pi * (it - warmup_iters) / (cosine_cycle_iters - warmup_iters))
+        return min_learning_rate + 0.5 * (max_learning_rate - min_learning_rate) * cos_lr
+    else:
+        return min_learning_rate
 
 
 def run_get_lr_cosine_schedule(
@@ -829,7 +946,16 @@ def run_get_lr_cosine_schedule(
     Returns:
         Learning rate at the given iteration under the specified schedule.
     """
-    raise NotImplementedError
+    return lr_cosine_schedule(it, max_learning_rate, min_learning_rate, warmup_iters, cosine_cycle_iters)
+
+
+def save_checkpoint(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    iteration: int,
+    out: str | os.PathLike | BinaryIO | IO[bytes],
+) -> None:
+    torch.save((model.state_dict(), optimizer.state_dict(), iteration), out)
 
 
 def run_save_checkpoint(
@@ -848,7 +974,18 @@ def run_save_checkpoint(
             we've completed.
         out (str | os.PathLike | BinaryIO | IO[bytes]): Path or file-like object to serialize the model, optimizer, and iteration to.
     """
-    raise NotImplementedError
+    save_checkpoint(model, optimizer, iteration, out)
+
+
+def load_checkpoint(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    in_: str | os.PathLike | BinaryIO | IO[bytes],
+) -> int:
+    model_state, optimizer_state, iteration = torch.load(in_)
+    model.load_state_dict(model_state)
+    optimizer.load_state_dict(optimizer_state)
+    return iteration
 
 
 def run_load_checkpoint(
@@ -869,7 +1006,7 @@ def run_load_checkpoint(
     Returns:
         int: the previously-serialized number of iterations.
     """
-    raise NotImplementedError
+    return load_checkpoint(model, optimizer, src)
 
 
 class BPETokenizer:
@@ -1003,6 +1140,10 @@ class BPETokenizer:
     def decode(self, ids: list[int]) -> str:
         byte_seq = b"".join(self.vocab[i] for i in ids if i in self.vocab)
         return byte_seq.decode("utf-8", errors="replace")
+
+    @functools.cached_property
+    def eos_token(self) -> int:
+        return self.encoder[b"<|endoftext|>"]
 
 
 def get_tokenizer(
