@@ -84,7 +84,12 @@ class Embedding(torch.nn.Module):
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
 
-        self.weight = torch.nn.Parameter(torch.empty(num_embeddings, embedding_dim, device=device, dtype=dtype))
+        self.weight = torch.nn.Parameter(
+            torch.nn.init.trunc_normal_(
+                torch.empty(num_embeddings, embedding_dim, device=device, dtype=dtype),
+                mean=0.0, std=1.0, a=-3.0, b=3.0,
+            )
+        )
 
     def forward(self, input: Int[Tensor, "..."]) -> Float[Tensor, "... d_model"]:
         return self.weight[input]
@@ -671,7 +676,7 @@ class RMSNorm(torch.nn.Module):
         self.d_model = d_model
         self.eps = eps
 
-        self.weight = torch.nn.Parameter(torch.rand(d_model, device=device, dtype=dtype))
+        self.weight = torch.nn.Parameter(torch.ones(d_model, device=device, dtype=dtype))
 
     def forward(self, x: Float[Tensor, "batch seq_len d_model"]) -> Float[Tensor, "batch seq_len d_model"]:
         in_type = x.dtype
@@ -743,8 +748,8 @@ def get_batch(dataset: npt.NDArray, batch_size: int, context_length: int, device
             yield dataset_[i:i + context_length_], dataset_[i + 1:i + context_length_ + 1]
 
     prefix, postfix = zip(*itertools.islice(iterate_sequences(dataset, context_length), batch_size))
-    prefix_tensor = torch.tensor(np.array(prefix), dtype=torch.long, device=device)
-    postfix_tensor = torch.tensor(np.array(postfix), dtype=torch.long, device=device)
+    prefix_tensor = torch.from_numpy(np.array(prefix, dtype=np.int64)).to(device)
+    postfix_tensor = torch.from_numpy(np.array(postfix, dtype=np.int64)).to(device)
     return prefix_tensor, postfix_tensor
 
 

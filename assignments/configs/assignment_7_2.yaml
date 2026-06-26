@@ -1,0 +1,43 @@
+experiment:
+  name: assignment_1_7_3_4
+  description: "Replaced SwiGLU with SiLU."
+  experiments_dir: experiments
+
+data:
+  train_path: data/encoded/tinystories_train.npy
+  val_path: data/encoded/tinystories_valid.npy
+  dtype: uint16
+
+model:
+  vocab_size: 10000
+  context_length: 256
+  d_model: 512
+  num_layers: 6
+  num_heads: 8
+  d_ff: 2048
+  rope_theta: 10000.0
+
+optimizer:
+  max_lr: 0.0005
+  min_lr: 3.0e-5
+  beta1: 0.8
+  beta2: 0.999
+  eps: 1.0e-8
+  weight_decay: 0.1
+  max_grad_norm: 1.0
+
+training:
+  max_iters: 20000
+  warmup_iters: 2000
+  batch_size: 128
+  log_interval: 250
+  val_interval: 500
+  val_iters: 20
+  checkpoint_interval: 5000
+  monitor_norms: True
+  resume_from: null
+
+wandb:
+  project: "SC336"
+  group: "assignment-1"
+  tags: [ "assignment-1", "assignment-1-7", "assignment-1-7-3", "assignment-1-7-3-4" ]

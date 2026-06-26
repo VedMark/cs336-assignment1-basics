@@ -1,0 +1,10 @@
+method: "grid"
+metric:
+  name: "val/loss"
+  goal: "minimize"
+run_caps: 100
+parameters:
+  optimizer:
+    parameters:
+      max_lr:
+        values: [ 1e-3, 5e-4, 3e-4, 2e-4, 1e-4, 5e-5 ]
